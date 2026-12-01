@@ -1,118 +1,95 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+mod path;
+
+use path::{Queue, Consumer};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
-const FRAME_COUNT: u64 = 1_000_000;
+const FRAMES_PER_PRODUCER: u64 = 100_000;
 const PAYLOAD_SIZE: usize = 64;
-const RING_SIZE: usize = 1024; // Small ring so producer can lap consumer
 
+#[derive(Debug)]
 struct TestFrame {
-    sequence: AtomicU64,
-    payload: [AtomicU64; PAYLOAD_SIZE / 8],
+    producer_id: u8,
+    sequence: u64,
+    payload: [u8; PAYLOAD_SIZE],
 }
 
 impl TestFrame {
-    fn new() -> Self {
-        const INIT: AtomicU64 = AtomicU64::new(0);
+    fn new(producer_id: u8, sequence: u64) -> Self {
+        let fill_byte = ((producer_id as u64 * 1000 + sequence) % 256) as u8;
         Self {
-            sequence: AtomicU64::new(0),
-            payload: [INIT; PAYLOAD_SIZE / 8],
+            producer_id,
+            sequence,
+            payload: [fill_byte; PAYLOAD_SIZE],
         }
     }
 
-    fn write(&self, seq: u64) {
-        let byte_val = seq % 256;
-        let fill = byte_val * 0x0101010101010101; // repeat byte across u64
-        for p in &self.payload {
-            p.store(fill, Ordering::Relaxed);
-        }
-        self.sequence.store(seq, Ordering::Release);
-    }
-
-    fn read(&self) -> (u64, bool) {
-        let seq = self.sequence.load(Ordering::Acquire);
-        let expected_byte = seq % 256;
-        let expected_fill = expected_byte * 0x0101010101010101;
-        let mut valid = true;
-        for p in &self.payload {
-            if p.load(Ordering::Relaxed) != expected_fill {
-                valid = false;
-                break;
-            }
-        }
-        (seq, valid)
-    }
-}
-
-struct RingBuffer {
-    slots: Box<[TestFrame]>,
-    write_pos: AtomicU64,
-}
-
-impl RingBuffer {
-    fn new() -> Self {
-        let slots: Vec<TestFrame> = (0..RING_SIZE).map(|_| TestFrame::new()).collect();
-        Self {
-            slots: slots.into_boxed_slice(),
-            write_pos: AtomicU64::new(0),
-        }
+    fn verify(&self) -> bool {
+        let expected_byte = ((self.producer_id as u64 * 1000 + self.sequence) % 256) as u8;
+        self.payload.iter().all(|&b| b == expected_byte)
     }
 }
 
 fn main() {
-    let ring = Arc::new(RingBuffer::new());
-    let ring_producer = Arc::clone(&ring);
-    let ring_consumer = Arc::clone(&ring);
+    let queue = Arc::new(Queue::new());
+    let total_frames = AtomicU64::new(0);
+    let total_frames_ref = Arc::new(total_frames);
 
-    let producer = thread::spawn(move || {
-        for i in 1..=FRAME_COUNT {
-            let idx = (i as usize - 1) % RING_SIZE;
-            ring_producer.slots[idx].write(i);
-            ring_producer.write_pos.store(i, Ordering::Release);
-        }
-    });
+    // Spawn 3 producer threads
+    let producers: Vec<_> = (0..3)
+        .map(|id| {
+            let q = Arc::clone(&queue);
+            let counter = Arc::clone(&total_frames_ref);
+            thread::spawn(move || {
+                for seq in 0..FRAMES_PER_PRODUCER {
+                    let frame = TestFrame::new(id, seq);
+                    q.producer(frame);
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
 
+    // Consumer thread
+    let queue_consumer = Arc::clone(&queue);
+    let consumer_counter = Arc::clone(&total_frames_ref);
     let consumer = thread::spawn(move || {
+        let mut consumer = Consumer::new(queue_consumer);
         let mut mismatches = 0u64;
-        let mut overwrites = 0u64;
-        let mut expected_seq = 1u64;
+        let mut received = 0u64;
+        let mut per_producer = [0u64; 3];
+        let expected_total = 3 * FRAMES_PER_PRODUCER;
 
-        while expected_seq <= FRAME_COUNT {
-            // Busy-loop to simulate slow consumer
-            for _ in 0..50 {
-                std::hint::black_box(());
-            }
+        while received < expected_total {
+            let frame = consumer.display();
+            received += 1;
 
-            let idx = ((expected_seq - 1) as usize) % RING_SIZE;
-            let (seq, payload_valid) = ring_consumer.slots[idx].read();
-
-            if seq == 0 {
-                // Not written yet, spin
-                continue;
-            }
-
-            if seq > expected_seq {
-                // Frame was overwritten - producer lapped us
-                overwrites += seq - expected_seq;
-                expected_seq = seq;
-            }
-
-            if !payload_valid {
+            if !frame.verify() {
                 mismatches += 1;
             }
 
-            expected_seq += 1;
+            if frame.producer_id < 3 {
+                per_producer[frame.producer_id as usize] += 1;
+            }
         }
-        (mismatches, overwrites)
+
+        (mismatches, per_producer)
     });
 
-    producer.join().unwrap();
-    let (mismatches, overwrites) = consumer.join().unwrap();
+    // Wait for producers
+    for p in producers {
+        p.join().unwrap();
+    }
 
-    let total_issues = mismatches + overwrites;
-    if total_issues == 0 {
-        println!("PASS: {} frames verified with zero mismatches", FRAME_COUNT);
+    let (mismatches, per_producer) = consumer.join().unwrap();
+
+    println!("Received frames per producer: {:?}", per_producer);
+    println!("Total frames: {}", per_producer.iter().sum::<u64>());
+
+    if mismatches == 0 {
+        println!("PASS: All frames verified with zero mismatches");
     } else {
-        println!("FAIL: {} torn reads, {} overwrites detected", mismatches, overwrites);
+        println!("FAIL: {} payload mismatches detected", mismatches);
     }
 }
